@@ -1,4 +1,5 @@
 import { View } from "gpui-kit";
+import * as fs from "fs/promises";
 import { v_flex, InputState } from "gpui-base";
 import {
   spaces,
@@ -61,6 +62,54 @@ import {
 } from "./guards.js";
 import { createReviewerToolExecutor, buildReviewFixPrompt } from "./reviewer_tools.js";
 import { checkOrcaUpdate, runOrcaUpdate } from "./updater.js";
+
+let curlReqSeq = 0;
+
+async function longTimeoutFetch(url, init = {}) {
+  const timeoutSec = 595;
+  const reqPath = `${normPath(appHome())}/mods/orca/.req-${++curlReqSeq}.json`;
+  const args = ["-sS", "--max-time", String(timeoutSec), "-X", init.method || "POST", "-w", "\n%{http_code}"];
+  if (init.headers && typeof init.headers === "object") {
+    for (const [k, v] of Object.entries(init.headers)) {
+      if (v !== undefined && v !== null) {
+        args.push("-H", `${k}: ${v}`);
+      }
+    }
+  }
+  const hasBody = typeof init.body === "string" && init.body.length > 0;
+  if (hasBody) {
+    await fs.writeFile(reqPath, init.body);
+    args.push("--data-binary", `@${reqPath}`);
+  }
+  args.push(url);
+
+  try {
+    const res = await exec("curl", args, { timeout: 600000 });
+    if (res.code !== 0) {
+      throw new Error(res.stderr?.trim() || `curl failed with exit code ${res.code}`);
+    }
+    const out = String(res.stdout ?? "");
+    const lastNl = out.lastIndexOf("\n");
+    const statusStr = lastNl >= 0 ? out.slice(lastNl + 1).trim() : out.trim();
+    const bodyText = lastNl >= 0 ? out.slice(0, lastNl) : "";
+    const status = Number(statusStr);
+    if (!Number.isFinite(status) || status <= 0) {
+      throw new Error(`Invalid HTTP status from curl: ${statusStr}`);
+    }
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: String(status),
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText),
+      body: { cancel: async () => {} },
+    };
+  } finally {
+    if (hasBody) {
+      await fs.unlink(reqPath).catch(() => {});
+    }
+  }
+}
 import {
   ORCA_ACTIVE_STATES,
   createSessionState,
@@ -2199,11 +2248,12 @@ export default class Orca extends View {
             reviewAttempt,
             reviewHistory,
           },
-          fetch,
+          longTimeoutFetch,
           toolExecutor,
           onProgress,
           {
             waitOnError: true,
+            timeoutMs: 0,
             sleepFn: (ms) => cx.sleep(ms),
             timeoutFn: (ms) => cx.sleep(ms),
             shouldAbort: () => session.runSeq !== seq,
